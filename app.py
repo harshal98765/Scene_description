@@ -1,56 +1,47 @@
-
-import cv2
-import time
-import torch
+# app.py (Hugging Face / Gradio-ready)
+import os
+import tempfile
+import numpy as np
 from PIL import Image
-from ultralytics import YOLO
+import torch
+import gradio as gr
 from transformers import BlipProcessor, BlipForConditionalGeneration
-import pyttsx3
+from ultralytics import YOLO
+from gtts import gTTS
 
-# -----------------------------
-# SETTINGS
-# -----------------------------
-FRAME_INTERVAL_SEC = 4    # delay between frames so TTS can finish
-CONF_THRESHOLD = 0.35     # YOLO min confidence
+# -------- CONFIG ----------
+# Use base for faster cold start; change to "-large" if you set GPU in Space
+MODEL_NAME = "Salesforce/blip-image-captioning-base"
+CONF_THRESHOLD = 0.35
 USE_GPU = torch.cuda.is_available()
 
-# -----------------------------
-# LOAD MODELS
-# -----------------------------
-print("Loading BLIP-Large model...")
-processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-large")
-blip_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-large")
+# -------- LOAD MODELS -----
+print("Loading BLIP model:", MODEL_NAME)
+processor = BlipProcessor.from_pretrained(MODEL_NAME)
+blip_model = BlipForConditionalGeneration.from_pretrained(MODEL_NAME)
 if USE_GPU:
     blip_model.to("cuda")
 
-print("Loading YOLOv8n...")
+print("Loading YOLOv8n (will download weights if needed)...")
 yolo = YOLO("yolov8n.pt")
 if USE_GPU:
     yolo.to("cuda")
 
-# -----------------------------
-# TTS FUNCTION (re-initialize every time)
-# -----------------------------
-def speak(text):
-    engine = pyttsx3.init(driverName="sapi5")  # Windows
-    engine.setProperty("rate", 150)  # slower for clarity
-    voices = engine.getProperty("voices")
-    engine.setProperty("voice", voices[0].id)  # change to [1] for female voice
-    engine.say(text)
-    engine.runAndWait()
-    engine.stop()
+# -------- MAIN FUNCTION ---
+def describe_scene(image):
+    # gradio sends PIL Image when inputs=gr.Image(type="pil")
+    if isinstance(image, str):
+        pil = Image.open(image).convert("RGB")
+    else:
+        pil = image.convert("RGB") if isinstance(image, Image.Image) else Image.fromarray(image)
 
-# -----------------------------
-# SCENE DESCRIPTION
-# -----------------------------
-def describe_scene(frame):
     # BLIP caption
-    pil_image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-    inputs = processor(pil_image, return_tensors="pt").to("cuda" if USE_GPU else "cpu")
+    inputs = processor(pil, return_tensors="pt").to("cuda" if USE_GPU else "cpu")
     out = blip_model.generate(**inputs, max_new_tokens=50)
     caption = processor.decode(out[0], skip_special_tokens=True)
 
-    # YOLO objects
+    # YOLO object detection
+    frame = np.array(pil)[:, :, ::-1]  # RGB -> BGR
     results = yolo(frame, verbose=False)
     detected = []
     for r in results:
@@ -59,44 +50,24 @@ def describe_scene(frame):
                 label = r.names[int(box.cls)]
                 detected.append(label)
     if detected:
-        caption += ". Objects detected: " + ", ".join(set(detected))
+        caption += ". Objects detected: " + ", ".join(sorted(set(detected)))
 
-    return caption
+    # Generate TTS (gTTS works in Spaces)
+    tts = gTTS(text=caption, lang="en")
+    tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
+    tmp.close()
+    tts.save(tmp.name)
 
-# -----------------------------
-# MAIN LOOP
-# -----------------------------
-def main():
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("Error: Camera not accessible")
-        return
+    return caption, tmp.name
 
-    print("Press 'q' to quit.")
-
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            print("Failed to capture frame.")
-            break
-
-        description = describe_scene(frame)
-        print("Scene:", description)
-
-        # Speak each description separately
-        speak(description)
-
-        # Wait before next frame (so speech finishes)
-        time.sleep(FRAME_INTERVAL_SEC)
-
-        cv2.imshow("Camera Feed", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-    cap.release()
-    cv2.destroyAllWindows()
+# -------- GRADIO UI -------
+demo = gr.Interface(
+    fn=describe_scene,
+    inputs=gr.Image(type="pil", label="Upload Image"),
+    outputs=[gr.Textbox(label="Scene Description"), gr.Audio(type="filepath", label="Audio")],
+    title="Scene Description for Blind People",
+    description="Upload an image and get a scene description with audio."
+)
 
 if __name__ == "__main__":
-    main()
-
-
+    demo.launch()
